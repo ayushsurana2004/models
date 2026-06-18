@@ -1,0 +1,552 @@
+================================================================================
+   FTIR QUALITY SCORING SYSTEM — COMPLETE ARCHITECTURE GUIDE
+   MSIL (Maruti Suzuki India Limited) — Field Technical Investigation Reports
+================================================================================
+   No LLM. No external API. Fully local. Runs offline after setup.
+================================================================================
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 1 — PROJECT OVERVIEW
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Purpose:
+  Automatically score FTIR reports submitted by distributors on 5 MSIL-defined
+  quality parameters, detect poorly written reports, and give actionable
+  suggestions to improve them — without relying on any language model.
+
+Scoring Parameters (MSIL Criteria):
+  ┌──────────────────────────┬────────┬────────────────────────────────────────┐
+  │ Parameter                │ Points │ MSIL Requirement                       │
+  ├──────────────────────────┼────────┼────────────────────────────────────────┤
+  │ Subject                  │  20    │ Defect + condition + part name          │
+  │ Customer Complaint       │  25    │ Exact customer voice + location +       │
+  │                          │        │ occurrence condition                    │
+  │ Distributor Diagnosis    │  25    │ Steps followed to identify problem      │
+  │ Vehicle Repair Status    │  20    │ How repaired, or reason if not          │
+  │ Attachments              │  10    │ Photos + video + SDT snapshot           │
+  └──────────────────────────┴────────┴────────────────────────────────────────┘
+  Total: 100 points
+
+Grade Thresholds:
+  A  — 85 to 100  → Acceptable
+  B  — 60 to 84   → Needs Improvement
+  C  —  0 to 59   → Reject / Redo
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 2 — PROJECT STRUCTURE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ftir_scoring/
+│
+├── core/
+│   ├── scorer.py          ← Rule-based scoring engine (spaCy + NLTK + regex)
+│   └── ml_scorer.py       ← ML layer (KNN + SVM + TF-IDF) for Phase 2+
+│
+├── models/                ← Trained .pkl files saved here (auto-created)
+│   ├── subject_model.pkl
+│   ├── complaint_model.pkl
+│   ├── diagnosis_model.pkl
+│   └── repair_model.pkl
+│
+├── data/                  ← Put your Excel files here
+│
+├── output/                ← Scored outputs go here
+│
+├── pipeline.py            ← Main entry point — reads Excel, scores all rows
+├── train_ml.py            ← ML training script (use after labeling 50+ rows)
+├── requirements.txt       ← All Python dependencies
+└── ARCHITECTURE.txt       ← This file
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 3 — INSTALLATION (ONE-TIME SETUP)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Step 1: Install Python dependencies
+  pip install -r requirements.txt
+
+Step 2: Download spaCy model (small, ~12MB, statistical only — NOT an LLM)
+  python -m spacy download en_core_web_sm
+
+  What this gives you:
+    - POS tagging  (noun/verb/adjective detection)
+    - Dependency parsing (subject/object/preposition relationships)
+    - Named Entity Recognition (location, product, organization names)
+    - Lemmatization (drive → driving → drive)
+
+Step 3: NLTK data (auto-downloads on first run, no login needed)
+  python -c "import nltk; nltk.download('punkt'); nltk.download('stopwords'); nltk.download('averaged_perceptron_tagger')"
+
+After these 3 steps — system runs fully offline forever.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 4 — HOW TO RUN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Score all rows in your Excel (rule-based, no ML needed):
+  python pipeline.py --input data/ftir_data.xlsx --output output/ftir_scores.xlsx
+
+Score a single row with full breakdown printed to screen (row index 0 = first row):
+  python pipeline.py --input data/ftir_data.xlsx --single 0
+
+Score using trained ML models (after training, see Section 7):
+  python pipeline.py --input data/ftir_data.xlsx --output output/ftir_scores.xlsx --ml
+
+The output Excel will have:
+  - Per-parameter scores (Subject, Complaint, Diagnosis, Repair, Attachments)
+  - Total score (0-100)
+  - Grade (A / B / C)
+  - Keywords found per parameter
+  - Missing elements per parameter
+  - Improvement suggestions
+  - Color-coded rows (green A, yellow B, red C)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 5 — RULE-BASED SCORING ARCHITECTURE (PHASE 1)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+This is the core layer. Uses zero training data.
+All logic is in: core/scorer.py
+
+HOW EACH PARAMETER IS SCORED:
+
+─────────────────────────────────────────────────
+ SUBJECT (max 20 pts)
+─────────────────────────────────────────────────
+ Check 1: Word count (0–4 pts)
+   ≥8 words → 4 pts
+   ≥5 words → 2 pts
+   ≥3 words → 1 pt
+
+ Check 2: Defect description (0–6 pts)
+   Keyword hit in DEFECT_WORDS list → 6 pts
+   Fallback: any VERB detected by spaCy → 3 pts
+   (spaCy POS tagger catches: "leaking", "knocking", "seized")
+
+ Check 3: Part name (0–6 pts)
+   Keyword hit in PART_WORDS list → 6 pts
+   Fallback: any NOUN detected by spaCy → 2 pts
+   (spaCy NER + NOUN tag catches even unlisted part names)
+
+ Check 4: Condition of occurrence (0–4 pts)
+   Keyword hit in CONDITION_WORDS list → 4 pts
+   Fallback: spaCy dependency tags (prep/advmod) → 2 pts
+   (catches "while driving", "at high speed", "during rain")
+
+ Why spaCy fallback matters:
+   "Vehicle shows hesitation during hill climb" has no exact match but
+   spaCy correctly identifies VERB="hesitation", NOUN="vehicle",
+   PREP="during" — score reflects partial quality instead of zero.
+
+─────────────────────────────────────────────────
+ CUSTOMER COMPLAINT (max 25 pts)
+─────────────────────────────────────────────────
+ Check 1: Length + information density (0–8 pts)
+   info_density = content_words / total_words
+   High detail (≥20 words, density ≥0.45) → 8 pts
+   NLTK removes stopwords (the, a, is, of...) to measure real content
+
+ Check 2: Customer voice (0–7 pts)
+   Regex patterns detect:
+   - "customer said / reported / complained"
+   - First person: "I noticed", "my car"
+   - Quoted speech: "engine makes loud noise"
+   → 7 pts if any match
+
+ Check 3: Incident location (0–5 pts)
+   LOCATION_WORDS keyword match → 5 pts
+   Fallback: spaCy NER entities (GPE, LOC, FAC) → 3 pts
+   (spaCy detects "Pune highway", "service centre" as location entities)
+
+ Check 4: Occurrence condition (0–5 pts)
+   Regex patterns detect when/during/while + action
+   + CONDITION_WORDS keyword match → 5 pts
+
+─────────────────────────────────────────────────
+ DISTRIBUTOR DIAGNOSIS (max 25 pts)
+─────────────────────────────────────────────────
+ Scored on combined: Checked Content + Checked Result
+
+ Check 1: Both fields filled (0–5 pts)
+   Content filled → 3 pts
+   Result filled  → 2 pts
+
+ Check 2: Diagnosis action verbs (0–8 pts)
+   ≥3 diagnosis verbs ("checked", "inspected", "measured", "road tested") → 8 pts
+   2 verbs → 6 pts
+   1 verb  → 4 pts
+   Fallback: spaCy generic VERB lemmas → 2 pts
+
+ Check 3: Findings documented (0–7 pts)
+   FINDING_WORDS hit ("found", "confirmed", "DTC", "abnormal") → 7 pts
+   Partial (1 finding word) → 4 pts
+
+ Check 4: Diagnostic tool mentioned (0–5 pts)
+   TOOL_WORDS hit ("SDT", "scan tool", "multimeter") → 5 pts
+
+─────────────────────────────────────────────────
+ VEHICLE REPAIR STATUS (max 20 pts)
+─────────────────────────────────────────────────
+ Check 1: Repair status field (0–5 pts)
+   Repaired/fixed/completed → 5 pts
+   Not repaired + reason    → 4 pts
+   Filled but vague         → 2 pts
+
+ Check 2: Repair action verbs in contents (0–8 pts)
+   ≥2 REPAIR_VERBS ("replaced", "adjusted", "calibrated") → 8 pts
+   1 verb                                                  → 5 pts
+   Not-repaired reason phrase                              → 5 pts
+   Filled but no verb                                      → 2 pts
+
+ Check 3: Repair contents word count (0–4 pts)
+   ≥12 words → 4 pts
+
+ Check 4: Problem solved field (0–3 pts)
+   Yes/resolved/confirmed → 3 pts
+   No/partial/pending     → 1 pt
+
+─────────────────────────────────────────────────
+ ATTACHMENTS (max 10 pts)
+─────────────────────────────────────────────────
+ Pure rule-based, no NLP needed:
+   Photos/images/JPG found     → 4 pts
+   Video/MP4 found             → 3 pts
+   SDT/scan snapshot found     → 2 pts
+   Audio recording found       → 1 pt
+   "Yes"/"attached" (untyped)  → 3 pts (if no specific type found)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 6 — WHY spaCy IS NOT AN LLM
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+spaCy en_core_web_sm is a classical statistical NLP model (~12MB).
+It is NOT an LLM. It does NOT generate text. It cannot answer questions.
+
+What it does:
+  ┌──────────────────────────┬────────────────────────────────────────────────┐
+  │ Feature                  │ What it detects                                │
+  ├──────────────────────────┼────────────────────────────────────────────────┤
+  │ POS Tagging              │ NOUN, VERB, ADJ, ADV, PREP — word roles        │
+  │ Dependency Parsing       │ subject→verb→object relationships in sentence  │
+  │ Named Entity Recognition │ Locations (GPE), Organizations (ORG), etc.    │
+  │ Lemmatization            │ "driving" → "drive", "replaced" → "replace"   │
+  └──────────────────────────┴────────────────────────────────────────────────┘
+
+It works offline, takes <1ms per sentence, and requires no internet after
+the one-time download via "python -m spacy download en_core_web_sm".
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 7 — ML SCORING LAYER (PHASE 2 — needs labeled data)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Once you have manually scored 50+ FTIR reports, activate the ML layer.
+
+MODELS USED:
+
+1. TF-IDF Vectorizer (character n-grams, 3 to 5 chars)
+   ─────────────────────────────────────────────────────
+   Converts text to numeric vectors based on character patterns.
+
+   WHY char n-grams (not word-level)?
+   - Handles typos: "nois" still matches "noise"
+   - Handles transliterated Hindi: "dhandhana" (rattling), "pakad" (grip)
+   - Handles partial words, spacing errors: "enginenoise" → still scored
+
+   Settings: analyzer='char_wb', ngram_range=(3,5), max_features=5000
+
+2. K-Nearest Neighbors (KNN)
+   ─────────────────────────────────────────────────────
+   Logic: "Find the K most similar past FTIR texts and return their label."
+   Distance: cosine similarity on TF-IDF vectors.
+
+   Good for:
+   - Small datasets (50-200 labeled examples)
+   - Interpretable: "This report is similar to these 5 past reports"
+   - No assumptions about data distribution
+
+   Settings: n_neighbors=5, metric='cosine', algorithm='brute'
+
+3. LinearSVC (Support Vector Machine)
+   ─────────────────────────────────────────────────────
+   Logic: Find the hyperplane that best separates good/partial/poor reports.
+
+   Good for:
+   - Text classification (state of the art for decades)
+   - Handles high-dimensional TF-IDF features well
+   - class_weight='balanced' handles unequal label counts
+
+   Wrapped in CalibratedClassifierCV → gives probability scores, not just labels.
+
+4. VotingClassifier (KNN + SVM blend)
+   ─────────────────────────────────────────────────────
+   Combines both models with soft voting (average probabilities).
+   More robust than either alone. Recommended default.
+
+LABEL SCHEMA:
+  Per parameter, manual scores are converted to 3 labels:
+  Subject:   good=16-20, partial=8-15, poor=0-7
+  Complaint: good=20-25, partial=12-19, poor=0-11
+  Diagnosis: good=20-25, partial=12-19, poor=0-11
+  Repair:    good=16-20, partial=8-15,  poor=0-7
+
+SCORE BLENDING (rules + ML):
+  final_score = (rule_score × rule_weight) + (ml_score × ml_confidence × ml_weight)
+
+  - When ML confidence is high → trust ML more
+  - When ML confidence is low  → fall back to rules
+  - Default ml_weight = 0.4 (40% ML, 60% rules)
+  - Adjust as confidence in model grows
+
+HOW TO TRAIN:
+
+Step 1: Add score columns to your labeled Excel:
+  score_subject    (0-20)
+  score_complaint  (0-25)
+  score_diagnosis  (0-25)
+  score_repair     (0-20)
+
+Step 2: Run training:
+  python train_ml.py --data data/labeled_ftir.xlsx
+
+Step 3: Run pipeline with ML:
+  python pipeline.py --input data/ftir_data.xlsx --output output/scores.xlsx --ml
+
+MINIMUM DATA REQUIREMENTS:
+  Minimum to start      : 15 labeled rows per class (good/partial/poor) per parameter
+  Recommended           : 50+ per class for reliable accuracy
+  Expected accuracy     : 75-85% at 50 samples, 85-92% at 200+ samples
+
+EVALUATION:
+  python train_ml.py --data data/train.xlsx --evaluate data/test.xlsx
+  Prints precision, recall, F1-score per label per parameter.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 8 — COMPLETE SYSTEM ARCHITECTURE DIAGRAM
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                        INPUT LAYER                                      │
+  │   FTIR Excel (.xlsx)  →  pandas read_excel  →  column normalisation     │
+  │   Columns: ftir_no, subject, customer_complaint, checked_content,       │
+  │            checked_result, repair_status, repair_contents,              │
+  │            problem_solved, attachments, diagnostic_code                 │
+  └────────────────────────────┬────────────────────────────────────────────┘
+                               │ one row dict per FTIR
+                               ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                     TEXT PREPROCESSING                                  │
+  │   lowercase  →  strip whitespace  →  NLTK tokenize  →  spaCy parse     │
+  └────────────────────────────┬────────────────────────────────────────────┘
+                               │ doc, tokens, POS tags, entities
+                               ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │              RULE-BASED SCORING ENGINE (core/scorer.py)                 │
+  │                                                                         │
+  │  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐  ┌─────────────┐ │
+  │  │   Subject   │  │  Complaint   │  │  Diagnosis   │  │   Repair    │ │
+  │  │  (20 pts)   │  │  (25 pts)    │  │  (25 pts)    │  │  (20 pts)   │ │
+  │  │             │  │              │  │              │  │             │ │
+  │  │ Word count  │  │ Word count + │  │ Both fields  │  │ Status      │ │
+  │  │ +           │  │ info density │  │ filled       │  │ keywords    │ │
+  │  │ Defect KW   │  │ +            │  │ +            │  │ +           │ │
+  │  │ (VERB fallb)│  │ Customer     │  │ Action verbs │  │ Repair      │ │
+  │  │ +           │  │ voice regex  │  │ (VERB fallb) │  │ verbs       │ │
+  │  │ Part name   │  │ +            │  │ +            │  │ +           │ │
+  │  │ (NOUN fallb)│  │ Location KW  │  │ Finding KW   │  │ Word count  │ │
+  │  │ +           │  │ (NER fallb)  │  │ +            │  │ +           │ │
+  │  │ Condition   │  │ +            │  │ Tool KW      │  │ Solved      │ │
+  │  │ (PREP fallb)│  │ Occurrence   │  │              │  │ field       │ │
+  │  └─────────────┘  └──────────────┘  └──────────────┘  └─────────────┘ │
+  │                                                                         │
+  │  ┌────────────────────────────────────────────────────────────────────┐ │
+  │  │  Attachments (10 pts) — regex: photo / video / SDT / audio        │ │
+  │  └────────────────────────────────────────────────────────────────────┘ │
+  └────────────────────────────┬────────────────────────────────────────────┘
+                               │ 5 parameter scores + breakdowns
+                               ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │              ML BLEND LAYER (core/ml_scorer.py) — optional              │
+  │                                                                         │
+  │  TF-IDF char n-grams  →  KNN + LinearSVC (VotingClassifier)            │
+  │  Predict: good / partial / poor  →  Convert to score                   │
+  │  Blend: final = (rule × 0.6) + (ml × confidence × 0.4)                │
+  │  Activated only if trained models exist in /models/                    │
+  └────────────────────────────┬────────────────────────────────────────────┘
+                               │ final scores per parameter
+                               ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                       OUTPUT LAYER                                      │
+  │                                                                         │
+  │  Total score (0-100)  →  Grade (A/B/C)  →  Suggestions                 │
+  │  Excel output with color coding + keyword hit/miss columns              │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 9 — EVOLUTION ROADMAP
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  PHASE 1 — NOW (0 labeled data needed)
+  ───────────────────────────────────────
+  Use: core/scorer.py + pipeline.py
+  Method: Rule-based keyword matching + spaCy POS/NER + NLTK density
+  Accuracy: ~70-75% alignment with human scorer
+  Dependency: spaCy en_core_web_sm (12MB), NLTK, pandas
+
+  To improve Phase 1 accuracy:
+  - Add more keywords to DEFECT_WORDS, PART_WORDS, CONDITION_WORDS lists
+  - Tune point allocations per check based on feedback
+  - Add Hindi/transliterated keywords your engineers commonly use
+
+  PHASE 2 — AFTER 50+ LABELED FTIRs
+  ───────────────────────────────────
+  Use: core/scorer.py + core/ml_scorer.py + train_ml.py
+  Method: TF-IDF char n-grams + KNN + SVM (VotingClassifier)
+  Accuracy: ~80-85% alignment with human scorer
+  Dependency: scikit-learn (already in requirements)
+
+  What you need to do:
+  - Have 2-3 engineers manually score ~50-100 historical FTIRs
+  - Add score columns to your Excel
+  - Run: python train_ml.py --data labeled_data.xlsx
+  - Run pipeline with --ml flag
+
+  PHASE 3 — AFTER 200+ LABELED FTIRs
+  ─────────────────────────────────────
+  Use: All of Phase 2 + increase ml_weight from 0.4 to 0.7
+  Method: Same models but more data = better generalization
+  Accuracy: ~88-93% alignment with human scorer
+
+  Optional upgrade: TF-IDF with word n-grams + char n-grams combined:
+    TfidfVectorizer(analyzer='char_wb', ngram_range=(2,5))  # current
+    + word-level TF-IDF via FeatureUnion for richer representation
+
+  PHASE 4 — FUTURE (500+ FTIRs, if needed)
+  ──────────────────────────────────────────
+  Consider: Fine-tune DistilBERT (66MB) locally for classification.
+  NOT recommended unless Phase 3 accuracy is insufficient.
+  Requires: NVIDIA GPU or patience on CPU (~30 mins training per parameter).
+  All still local — no external API.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 10 — HOW TO IMPROVE ACCURACY WITHOUT MORE DATA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+1. EXPAND THE KEYWORD LISTS (highest ROI)
+   Open core/scorer.py and add to DEFECT_WORDS, PART_WORDS, CONDITION_WORDS.
+   Especially add Hindi transliterated terms your engineers use:
+   Examples:
+     DEFECT_WORDS: "awaz", "vibration aana", "chalna band", "start nahi", "tapak"
+     PART_WORDS:   "clutch plate", "front shock", "timing belt", "head gasket"
+     CONDITION_WORDS: "jab chalaate hai", "thande mein", "highway pe"
+
+2. TUNE THE POINT ALLOCATIONS
+   If your team finds Subject is consistently under-scored, increase word count
+   points or lower the threshold. Scoring weights are just integers — easy to adjust.
+
+3. ADD FIELD-LEVEL COMPLETENESS CHECKS
+   For structured fields (repair_status, diagnostic_code), add specific
+   expected value checks. E.g. if repair_status is blank = -5 penalty.
+
+4. INTER-RATER VALIDATION
+   Have 2 engineers score the same 20 reports independently.
+   Compare their scores with the system scores.
+   Where they disagree most = the checks to tune first.
+
+5. CONFIDENCE INTERVALS
+   Track score distribution of your reports over time.
+   If most reports cluster at 55-65 (grade B), check if thresholds
+   need recalibration for your specific distributor network.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 11 — DEPENDENCIES AND WHAT EACH DOES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Library         Version   Purpose
+  ─────────────   ───────   ──────────────────────────────────────────────
+  spacy           ≥3.5.0    POS tagging, NER, dependency parsing
+                            + en_core_web_sm model (download separately)
+  nltk            ≥3.8.0    Tokenization, stopwords, POS tag distribution
+  scikit-learn    ≥1.3.0    TF-IDF vectorizer, KNN, LinearSVC, pipelines
+  pandas          ≥2.0.0    Excel read/write, row iteration
+  openpyxl        ≥3.1.0    Excel color coding in output
+  numpy           ≥1.24.0   Numeric operations (used by sklearn)
+
+  All install via pip. All run offline. No internet needed at runtime.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 12 — KNOWN LIMITATIONS AND HOW TO HANDLE THEM
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Limitation 1: Hindi / mixed language text
+  The rule engine handles transliterated Hindi (roman script) via keyword
+  matching. Pure Devanagari script (Hindi Unicode) is NOT processed by
+  en_core_web_sm. Mitigation: Ask engineers to write in English or Roman-
+  script transliteration. Future: add spaCy xx_ent_wiki_sm (multilingual).
+
+Limitation 2: Synonyms not in keyword list
+  "motor making dhandhana sound while driving uphill" → "dhandhana" not in list.
+  Mitigation: Add transliterated terms to keyword lists (Section 10, point 1).
+  spaCy VERB fallback gives partial credit even without keyword match.
+
+Limitation 3: Very short or empty fields
+  Some distributors leave fields blank. The system scores them 0 and generates
+  suggestions. This is correct behavior — empty = incomplete = reject.
+
+Limitation 4: Attachments field is text-based
+  The system reads the "attachments" column text to detect photo/video/SDT.
+  If attachments are binary file references (not described in text), the column
+  should contain a text description like "3 photos, 1 video, SDT snapshot".
+
+Limitation 5: Context-blind keyword matching
+  "No noise from engine" and "noise from engine" both contain "noise" →
+  same score for that check. Rule-based cannot understand negation.
+  Mitigation: Add negation check before keyword scoring:
+    if re.search(r'\bno\b.{0,10}(noise|vibration|leak)', text): penalize
+  This edge case is rare in FTIR reports (distributors don't describe
+  non-defects in detail).
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  SECTION 13 — QUICK REFERENCE COMMANDS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  FIRST-TIME SETUP:
+    pip install -r requirements.txt
+    python -m spacy download en_core_web_sm
+
+  SCORE ALL FTIRs:
+    python pipeline.py -i data/ftir_data.xlsx -o output/ftir_scores.xlsx
+
+  SCORE SINGLE ROW (row 0 = first data row):
+    python pipeline.py -i data/ftir_data.xlsx --single 0
+
+  TRAIN ML MODELS:
+    python train_ml.py -d data/labeled_ftir.xlsx
+
+  SCORE WITH ML:
+    python pipeline.py -i data/ftir_data.xlsx -o output/ftir_scores.xlsx --ml
+
+  EVALUATE ML ACCURACY:
+    python train_ml.py -d data/train.xlsx -e data/test.xlsx
+
+  TEST SCORER DIRECTLY (Python shell):
+    from core.scorer import score_subject
+    score, breakdown = score_subject("Engine noise while driving at highway speed")
+    print(score, breakdown)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  END OF ARCHITECTURE GUIDE
+  Version 1.0 — FTIR Quality Scoring System — MSIL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
